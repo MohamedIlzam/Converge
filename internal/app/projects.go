@@ -72,6 +72,9 @@ func (s *server) projectRoutes(r chi.Router) {
 
 func (s *server) viewer(r *http.Request) (student, error) {
 	user, err := s.current(r)
+	if err == nil && !user.EmailVerified {
+		return student{}, nil
+	}
 	var f failure
 	if errors.As(err, &f) && f.status == 401 {
 		return student{}, nil
@@ -105,7 +108,7 @@ func (s *server) discover(w http.ResponseWriter, r *http.Request) error {
 }
 
 func (s *server) myProjects(w http.ResponseWriter, r *http.Request) error {
-	user, err := s.current(r)
+	user, err := s.verifiedStudent(r)
 	if err != nil {
 		return err
 	}
@@ -168,7 +171,7 @@ func (s *server) ensureCapacity(ctx context.Context, tx pgx.Tx, userID int64) er
 }
 
 func (s *server) publish(w http.ResponseWriter, r *http.Request) error {
-	user, err := s.current(r)
+	user, err := s.verifiedStudent(r)
 	if err != nil {
 		return err
 	}
@@ -235,7 +238,7 @@ func alreadyMember(ctx context.Context, tx pgx.Tx, id, userID int64) (bool, erro
 }
 
 func (s *server) join(w http.ResponseWriter, r *http.Request) error {
-	user, err := s.current(r)
+	user, err := s.verifiedStudent(r)
 	if err != nil {
 		return err
 	}
@@ -307,7 +310,7 @@ func (s *server) join(w http.ResponseWriter, r *http.Request) error {
 }
 
 func (s *server) invite(w http.ResponseWriter, r *http.Request) error {
-	user, err := s.current(r)
+	user, err := s.verifiedStudent(r)
 	if err != nil {
 		return err
 	}
@@ -359,7 +362,7 @@ type application struct {
 }
 
 func (s *server) applications(w http.ResponseWriter, r *http.Request) error {
-	user, err := s.current(r)
+	user, err := s.verifiedStudent(r)
 	if err != nil {
 		return err
 	}
@@ -392,7 +395,7 @@ func (s *server) applications(w http.ResponseWriter, r *http.Request) error {
 }
 
 func (s *server) reviewApplication(w http.ResponseWriter, r *http.Request) error {
-	user, err := s.current(r)
+	user, err := s.verifiedStudent(r)
 	if err != nil {
 		return err
 	}

@@ -74,7 +74,7 @@ type room struct {
 
 func (s *server) enterRoom(r *http.Request) (room, error) {
 	var a room
-	user, err := s.current(r)
+	user, err := s.verifiedStudent(r)
 	if err != nil {
 		return a, err
 	}
