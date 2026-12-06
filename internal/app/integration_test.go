@@ -353,3 +353,43 @@ func TestVerifiedEmailRequiredForPrivateInvitesAndTeamActions(t *testing.T) {
 	pending.expect(t, "POST", private+"/join", map[string]string{}, 200, nil)
 	pending.expect(t, "GET", private+"/workspace", nil, 200, nil)
 }
+
+func TestDailyNexusPostsOnlyOneActionableReminder(t *testing.T) {
+	base, db := isolatedAPI(t, 3)
+	lead, _ := registerClient(t, base, db, "Leader")
+	teammate, member := registerClient(t, base, db, "Teammate")
+	room := publishProject(t, lead, "Quiet working group", "private", "instant")
+	empty := publishProject(t, lead, "No actions yet", "public", "instant")
+	lead.expect(t, "POST", room+"/invitations", map[string]string{"email": member.Email}, 204, nil)
+	teammate.expect(t, "POST", room+"/join", map[string]string{}, 200, nil)
+	lead.expect(t, "POST", room+"/workspace/tasks", map[string]any{"title": "Test the demo", "assigneeId": member.ID, "dueDate": "2026-05-31"}, 201, nil)
+	lead.expect(t, "POST", room+"/workspace/tasks", map[string]any{"title": "Schedule demo", "dueDate": "2026-06-02"}, 201, nil)
+	if _, err := db.Exec(t.Context(), "UPDATE project_members SET joined_at='2026-05-25T02:00:00Z' WHERE student_id=$1", member.ID); err != nil {
+		t.Fatal(err)
+	}
+	// May 31 UTC is already June 1 in Colombo.
+	runAt := time.Date(2026, 5, 31, 20, 0, 0, 0, time.UTC)
+	var group sync.WaitGroup
+	for range 2 {
+		group.Go(func() {
+			if err := SendDailyNexusCheckIns(t.Context(), db, runAt); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+	group.Wait()
+	var chat []chatMessage
+	lead.expect(t, "GET", room+"/workspace/messages", nil, 200, &chat)
+	if len(chat) != 1 || !chat[0].Nexus {
+		t.Fatalf("expected exactly one scheduled Nexus message: %+v", chat)
+	}
+	for _, want := range []string{"Test the demo (Teammate) — overdue", "Schedule demo (Unassigned) — due tomorrow", "Teammate — could you share"} {
+		if !strings.Contains(chat[0].Body, want) {
+			t.Errorf("reminder lacks %q: %s", want, chat[0].Body)
+		}
+	}
+	lead.expect(t, "GET", empty+"/workspace/messages", nil, 200, &chat)
+	if len(chat) != 0 {
+		t.Fatal("Nexus posted in a room with nothing to follow up on")
+	}
+}
