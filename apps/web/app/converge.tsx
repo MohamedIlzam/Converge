@@ -7,6 +7,7 @@ import { api, categories, formValues, RequestError, tags, useResource, type Cate
 import { ProjectScreen } from './project-screen';
 
 import { Notice, Panel, useAction } from './ui';
+import { VerifyEmail } from './verify-email';
 
 export function Converge({ section, projectId }: { section: string; projectId?: string }) {
   const router = useRouter();
@@ -34,7 +35,7 @@ export function Converge({ section, projectId }: { section: string; projectId?: 
 
   function authenticated(student: Student) {
     setUser(student);
-    router.push('/');
+    router.push(student.emailVerified ? '/' : '/verify-email');
   }
 
   let screen: ReactNode;
@@ -42,12 +43,17 @@ export function Converge({ section, projectId }: { section: string; projectId?: 
     screen = <Discovery user={user} />;
   } else if (section === 'project' && projectId) {
     screen = <ProjectScreen key={`${projectId}:${user?.id ?? 0}`} projectId={projectId} user={user} />;
+  } else if (section === 'verify-email') {
+    screen = <VerifyEmail user={user} onVerified={setUser} />;
   } else if (section === 'signin' || section === 'register') {
     screen = <Account key={section} registration={section === 'register'} onAuth={authenticated} />;
   } else if (user === undefined) {
     screen = <p role="status">Loading your account…</p>;
   } else if (!user) {
     screen = <Panel title="Sign in to continue"><p className="muted">Use your student account to access this page.</p><Link className="button primary" href="/signin">Sign in</Link></Panel>;
+  } else if (!user.emailVerified && (section === 'publish' || section === 'mine')) {
+    screen = <Panel title="Verify your email"><p className="muted">Verify your email before creating or joining a team.</p>
+      <Link className="button primary" href="/verify-email">Verify email</Link></Panel>;
   } else if (section === 'publish') {
     screen = <Publish />;
   } else if (section === 'profile') {
@@ -76,7 +82,9 @@ export function Converge({ section, projectId }: { section: string; projectId?: 
           <div className="top-actions">
             {user ? <>
               <button className="button text-button" onClick={signOut} disabled={action.busy}>Sign out</button>
-              <Link className="button primary" href="/publish"><span aria-hidden="true">+</span> New project</Link>
+              {user.emailVerified
+                ? <Link className="button primary" href="/publish"><span aria-hidden="true">+</span> New project</Link>
+                : <Link className="button primary" href="/verify-email">Verify email</Link>}
             </> : user === null && <>
               <Link className="button text-button" href="/signin">Sign in</Link>
               <Link className="button primary" href="/register">Create account</Link>
@@ -108,7 +116,7 @@ function Discovery({ user }: { user: Student | null | undefined }) {
         <div className="hero-kicker">FOR STUDENTS ACROSS SRI LANKA</div>
         <h1>Build something<br />beyond campus<span>.</span></h1>
         <p>Find people to build with, from weekend hackathons to ideas worth a semester.</p>
-        <Link className="button hero-button" href={user ? '/publish' : '/register'}>{user ? 'Start a project' : 'Join Converge'} <span aria-hidden="true">↗</span></Link>
+        <Link className="button hero-button" href={user ? (user.emailVerified ? '/publish' : '/verify-email') : '/register'}>{user ? (user.emailVerified ? 'Start a project' : 'Verify email') : 'Join Converge'} <span aria-hidden="true">↗</span></Link>
       </div>
     </section>
     <section className="discover" aria-labelledby="discover-title">

@@ -45,7 +45,8 @@ export function ProjectScreen({ projectId, user }: { projectId: string; user: St
     {!member && <Panel title="Join the team">
       {user === undefined && <p role="status">Checking your account…</p>}
       {user === null && project.open && <Link className="button primary" href="/signin">Sign in to join</Link>}
-      {user && canJoin && <form className="fields" onSubmit={join}>
+      {user && !user.emailVerified && canJoin && <Link className="button primary" href="/verify-email">Verify email to join</Link>}
+      {user?.emailVerified && canJoin && <form className="fields" onSubmit={join}>
         {invited && <p>You have an invitation from the project lead.</p>}
         {project.joinMode === 'approval' && !invited && <label>Application note <span className="muted">(optional)</span><textarea name="note" rows={3} maxLength={500} placeholder="Tell the lead how you could help." /></label>}
         <Notice>{action.error}</Notice>

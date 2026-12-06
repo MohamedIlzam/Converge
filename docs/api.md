@@ -1,6 +1,6 @@
 # API reference
 
-Routes share the `/api` prefix. JSON mutations accept `Content-Type: application/json`. Authenticated requests use the `converge_session` cookie. An error response contains an `error` string. Private resources outside the caller's access use HTTP 404.
+Routes share the `/api` prefix. JSON mutations accept `Content-Type: application/json`. Authenticated requests use the `converge_session` cookie. An error response contains an `error` string. Private resources outside the caller's access use HTTP 404. Team actions require a verified email and return HTTP 403 until it is verified.
 
 ## Identity and projects
 
@@ -10,6 +10,8 @@ Routes share the `/api` prefix. JSON mutations accept `Content-Type: application
 | `POST /auth/register` | Public | `email`, `password`, `name`, `university`, `skills` → profile and session |
 | `POST /auth/login` | Public | `email`, `password` → profile and session |
 | `POST /auth/logout` | Session optional | Revokes the current session when present |
+| `POST /auth/email/request` | Student | Sends a verification link. Rate-limited responses include `Retry-After`. |
+| `POST /auth/email/verify` | Student who requested the link | `token` → verified profile |
 | `GET /me` | Student | Current profile |
 | `PUT /me` | Student | `name`, `university`, `skills` → updated profile |
 | `GET /projects` | Public | Filter using optional `q`, `category`, and `before`. Returns up to 25 open public projects. Use the last ID as `before` for the next page. |

@@ -3,6 +3,7 @@ package app
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -22,7 +23,7 @@ type testClient struct {
 	base string
 }
 
-func isolatedAPI(t *testing.T, limit int) (string, *pgxpool.Pool) {
+func isolatedAPI(t *testing.T, limit int, mailers ...VerificationMailer) (string, *pgxpool.Pool) {
 	t.Helper()
 	conn := os.Getenv("TEST_DATABASE_URL")
 	if conn == "" {
@@ -58,7 +59,11 @@ func isolatedAPI(t *testing.T, limit int) (string, *pgxpool.Pool) {
 			t.Fatal(err)
 		}
 	}
-	server := httptest.NewServer(New(db, Config{Origin: "http://localhost:3000", ProjectLimit: limit}))
+	configAPI := Config{Origin: "http://localhost:3000", ProjectLimit: limit}
+	if len(mailers) > 0 {
+		configAPI.VerificationMailer = mailers[0]
+	}
+	server := httptest.NewServer(New(db, configAPI))
 	t.Cleanup(server.Close)
 	return server.URL, db
 }
@@ -100,13 +105,23 @@ func (c testClient) expect(t *testing.T, method, path string, payload any, statu
 	}
 }
 
-func registerClient(t *testing.T, base, name string) (testClient, student) {
+func registerUnverified(t *testing.T, base, name string) (testClient, student) {
 	t.Helper()
 	client := newClient(base)
 	var user student
 	client.expect(t, "POST", "/auth/register", map[string]any{
 		"email": name + "@example.test", "password": "a strong password", "name": name, "university": "SLIIT", "skills": []string{"Go"},
 	}, 201, &user)
+	return client, user
+}
+
+func registerClient(t *testing.T, base string, db *pgxpool.Pool, name string) (testClient, student) {
+	t.Helper()
+	client, user := registerUnverified(t, base, name)
+	if _, err := db.Exec(t.Context(), "UPDATE students SET email_verified_at=now() WHERE id=$1", user.ID); err != nil {
+		t.Fatal(err)
+	}
+	client.expect(t, "GET", "/me", nil, 200, &user)
 	return client, user
 }
 
@@ -120,10 +135,10 @@ func publishProject(t *testing.T, client testClient, title, visibility, mode str
 }
 
 func TestTeamFormationAndWorkspace(t *testing.T) {
-	base, _ := isolatedAPI(t, 3)
-	lead, _ := registerClient(t, base, "Leader")
-	teammate, user := registerClient(t, base, "Member")
-	other, _ := registerClient(t, base, "Outsider")
+	base, db := isolatedAPI(t, 3)
+	lead, _ := registerClient(t, base, db, "Leader")
+	teammate, user := registerClient(t, base, db, "Member")
+	other, _ := registerClient(t, base, db, "Outsider")
 	guest := newClient(base)
 	project := publishProject(t, lead, "Build a transport app", "public", "approval")
 	private := publishProject(t, lead, "Private experiment", "private", "instant")
@@ -182,9 +197,9 @@ func TestTeamFormationAndWorkspace(t *testing.T) {
 }
 
 func TestConcurrentJoinsRespectActiveLimit(t *testing.T) {
-	base, _ := isolatedAPI(t, 2)
-	lead, _ := registerClient(t, base, "Lead")
-	member, _ := registerClient(t, base, "Teammate")
+	base, db := isolatedAPI(t, 2)
+	lead, _ := registerClient(t, base, db, "Lead")
+	member, _ := registerClient(t, base, db, "Teammate")
 	projects := []string{
 		publishProject(t, lead, "Project one", "public", "instant"),
 		publishProject(t, lead, "Project two", "public", "instant"),
@@ -246,9 +261,9 @@ func TestMutationOrigin(t *testing.T) {
 
 func TestNexusSuggestionsAndFollowUp(t *testing.T) {
 	base, db := isolatedAPI(t, 3)
-	lead, leader := registerClient(t, base, "Lead")
-	teammate, member := registerClient(t, base, "Member")
-	outsider, external := registerClient(t, base, "Other")
+	lead, leader := registerClient(t, base, db, "Lead")
+	teammate, member := registerClient(t, base, db, "Member")
+	outsider, external := registerClient(t, base, db, "Other")
 	path := publishProject(t, lead, "Nexus coordination", "public", "instant")
 	teammate.expect(t, "POST", path+"/join", map[string]string{}, 200, nil)
 	room := path + "/workspace"
@@ -285,4 +300,96 @@ func TestNexusSuggestionsAndFollowUp(t *testing.T) {
 	}
 	teammate.expect(t, "GET", room, nil, 200, nil)
 	teammate.expect(t, "POST", room+"/messages", map[string]string{"body": "Late message"}, 409, nil)
+}
+
+func TestVerifiedEmailRequiredForPrivateInvitesAndTeamActions(t *testing.T) {
+	links := make(chan string, 4)
+	base, db := isolatedAPI(t, 3, func(_ context.Context, _ string, link string) error {
+		links <- link
+		return nil
+	})
+	lead, _ := registerClient(t, base, db, "Lead")
+	pending, user := registerUnverified(t, base, "Pending")
+	outsider, _ := registerUnverified(t, base, "Outsider")
+	guest := newClient(base)
+	private := publishProject(t, lead, "Invite-only workspace", "private", "instant")
+	public := publishProject(t, lead, "Public opportunity", "public", "approval")
+	lead.expect(t, "POST", private+"/invitations", map[string]string{"email": user.Email}, 204, nil)
+	pending.expect(t, "GET", private, nil, 404, nil)
+	pending.expect(t, "GET", public, nil, 200, nil)
+	pending.expect(t, "GET", "/projects/mine", nil, 403, nil)
+	pending.expect(t, "POST", "/projects", projectInput{}, 403, nil)
+	pending.expect(t, "POST", private+"/join", map[string]string{}, 403, nil)
+	pending.expect(t, "POST", public+"/join", map[string]string{}, 403, nil)
+
+	pending.expect(t, "POST", "/auth/email/request", nil, 204, nil)
+	pending.expect(t, "POST", "/auth/email/request", nil, 429, nil)
+	link := <-links
+	token := strings.TrimPrefix(link, "http://localhost:3000/verify-email#")
+	body := map[string]string{"token": token}
+	guest.expect(t, "POST", "/auth/email/verify", body, 401, nil)
+	outsider.expect(t, "POST", "/auth/email/verify", body, 400, nil)
+	pending.expect(t, "GET", private, nil, 404, nil)
+	hash := sha256.Sum256([]byte(token))
+	var plaintextStored bool
+	if err := db.QueryRow(t.Context(), "SELECT EXISTS(SELECT 1 FROM email_verification_tokens WHERE token_hash=$1)", []byte(token)).Scan(&plaintextStored); err != nil || plaintextStored {
+		t.Fatalf("expected only the token digest to be stored, plaintext=%v error=%v", plaintextStored, err)
+	}
+	if _, err := db.Exec(t.Context(), "UPDATE email_verification_tokens SET expires_at=now()-interval '1 second' WHERE token_hash=$1", hash[:]); err != nil {
+		t.Fatal(err)
+	}
+	pending.expect(t, "POST", "/auth/email/verify", body, 400, nil)
+	if _, err := db.Exec(t.Context(), "UPDATE email_verification_tokens SET created_at=now()-interval '2 minutes' WHERE token_hash=$1", hash[:]); err != nil {
+		t.Fatal(err)
+	}
+	pending.expect(t, "POST", "/auth/email/request", nil, 204, nil)
+	body["token"] = strings.TrimPrefix(<-links, "http://localhost:3000/verify-email#")
+	pending.expect(t, "POST", "/auth/email/verify", body, 200, &user)
+	if !user.EmailVerified {
+		t.Fatal("email ownership was not marked verified")
+	}
+	pending.expect(t, "POST", "/auth/email/verify", body, 400, nil)
+	pending.expect(t, "GET", private, nil, 200, nil)
+	pending.expect(t, "POST", private+"/join", map[string]string{}, 200, nil)
+	pending.expect(t, "GET", private+"/workspace", nil, 200, nil)
+}
+
+func TestDailyNexusPostsOnlyOneActionableReminder(t *testing.T) {
+	base, db := isolatedAPI(t, 3)
+	lead, _ := registerClient(t, base, db, "Leader")
+	teammate, member := registerClient(t, base, db, "Teammate")
+	room := publishProject(t, lead, "Quiet working group", "private", "instant")
+	empty := publishProject(t, lead, "No actions yet", "public", "instant")
+	lead.expect(t, "POST", room+"/invitations", map[string]string{"email": member.Email}, 204, nil)
+	teammate.expect(t, "POST", room+"/join", map[string]string{}, 200, nil)
+	lead.expect(t, "POST", room+"/workspace/tasks", map[string]any{"title": "Test the demo", "assigneeId": member.ID, "dueDate": "2026-05-31"}, 201, nil)
+	lead.expect(t, "POST", room+"/workspace/tasks", map[string]any{"title": "Schedule demo", "dueDate": "2026-06-02"}, 201, nil)
+	if _, err := db.Exec(t.Context(), "UPDATE project_members SET joined_at='2026-05-25T02:00:00Z' WHERE student_id=$1", member.ID); err != nil {
+		t.Fatal(err)
+	}
+	// May 31 UTC is already June 1 in Colombo.
+	runAt := time.Date(2026, 5, 31, 20, 0, 0, 0, time.UTC)
+	var group sync.WaitGroup
+	for range 2 {
+		group.Go(func() {
+			if err := SendDailyNexusCheckIns(t.Context(), db, runAt); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+	group.Wait()
+	var chat []chatMessage
+	lead.expect(t, "GET", room+"/workspace/messages", nil, 200, &chat)
+	if len(chat) != 1 || !chat[0].Nexus {
+		t.Fatalf("expected exactly one scheduled Nexus message: %+v", chat)
+	}
+	for _, want := range []string{"Test the demo (Teammate) — overdue", "Schedule demo (Unassigned) — due tomorrow", "Teammate — could you share"} {
+		if !strings.Contains(chat[0].Body, want) {
+			t.Errorf("reminder lacks %q: %s", want, chat[0].Body)
+		}
+	}
+	lead.expect(t, "GET", empty+"/workspace/messages", nil, 200, &chat)
+	if len(chat) != 0 {
+		t.Fatal("Nexus posted in a room with nothing to follow up on")
+	}
 }

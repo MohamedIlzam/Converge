@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
 	"strconv"
@@ -32,6 +33,16 @@ func run() error {
 	if err != nil {
 		return fmt.Errorf("SECURE_COOKIES must be true or false")
 	}
+	origin := env("APP_ORIGIN", "http://localhost:3000")
+	parsedOrigin, err := url.Parse(origin)
+	if err != nil || parsedOrigin.Hostname() == "" || (parsedOrigin.Scheme != "http" && parsedOrigin.Scheme != "https") ||
+		origin != parsedOrigin.Scheme+"://"+parsedOrigin.Host || (secure && parsedOrigin.Scheme != "https") {
+		return fmt.Errorf("APP_ORIGIN must be an HTTP origin with no path, using HTTPS when SECURE_COOKIES is enabled")
+	}
+	mailer, err := smtpMailer(secure)
+	if err != nil {
+		return err
+	}
 	conn := os.Getenv("DATABASE_URL")
 	if conn == "" {
 		return fmt.Errorf("DATABASE_URL is required")
@@ -51,9 +62,10 @@ func run() error {
 	api := &http.Server{
 		Addr: env("API_ADDR", "127.0.0.1:8080"),
 		Handler: app.New(db, app.Config{
-			Origin:       env("APP_ORIGIN", "http://localhost:3000"),
-			SecureCookie: secure,
-			ProjectLimit: limit,
+			Origin:             origin,
+			SecureCookie:       secure,
+			ProjectLimit:       limit,
+			VerificationMailer: mailer,
 		}),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       15 * time.Second,

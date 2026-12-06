@@ -24,11 +24,12 @@ const sessionCookie = "converge_session"
 var dummyHash = []byte("$2a$10$RqDXX9YmZiuuvlkxigPEsOUteOo8qhuXtY5ZfxhoNkLyddDQMdKla")
 
 type student struct {
-	ID         int64    `json:"id"`
-	Email      string   `json:"email"`
-	Name       string   `json:"name"`
-	University string   `json:"university"`
-	Skills     []string `json:"skills"`
+	ID            int64    `json:"id"`
+	EmailVerified bool     `json:"emailVerified"`
+	Email         string   `json:"email"`
+	Name          string   `json:"name"`
+	University    string   `json:"university"`
+	Skills        []string `json:"skills"`
 }
 
 type profileInput struct {
@@ -114,10 +115,10 @@ func (s *server) current(r *http.Request) (student, error) {
 		return user, failure{401, "Sign in to continue."}
 	}
 	err := s.db.QueryRow(r.Context(), `
-		SELECT u.id, u.email, u.name, u.university, u.skills
+		SELECT u.id, u.email, u.name, u.university, u.skills, u.email_verified_at IS NOT NULL
 		FROM sessions s JOIN students u ON u.id=s.student_id
 		WHERE s.token_hash=$1 AND s.expires_at>now()`, token).
-		Scan(&user.ID, &user.Email, &user.Name, &user.University, &user.Skills)
+		Scan(&user.ID, &user.Email, &user.Name, &user.University, &user.Skills, &user.EmailVerified)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return user, failure{401, "Sign in to continue."}
 	}
@@ -184,8 +185,8 @@ func (s *server) login(w http.ResponseWriter, r *http.Request) error {
 	ctx := r.Context()
 	var user student
 	var hash string
-	err := s.db.QueryRow(ctx, `SELECT id,email,name,university,skills,password_hash FROM students WHERE email=$1`, email).
-		Scan(&user.ID, &user.Email, &user.Name, &user.University, &user.Skills, &hash)
+	err := s.db.QueryRow(ctx, `SELECT id,email,name,university,skills,email_verified_at IS NOT NULL,password_hash FROM students WHERE email=$1`, email).
+		Scan(&user.ID, &user.Email, &user.Name, &user.University, &user.Skills, &user.EmailVerified, &hash)
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		return err
 	}

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
 
-export type Student = { id: number; email: string; name: string; university: string; skills: string[] };
+export type Student = { id: number; email: string; emailVerified: boolean; name: string; university: string; skills: string[] };
 export type Category = 'passion' | 'hackathon' | 'startup';
 export type Relationship = '' | 'leader' | 'member' | 'invited' | 'pending' | 'accepted' | 'declined';
 export type Project = {
@@ -20,8 +20,8 @@ export type Project = {
   skills: string[];
 };
 
-export type Application = Omit<Student, 'id' | 'email'> & { studentId: number; note: string; status: string };
-export type TeamMember = Omit<Student, 'email'>;
+export type Application = Omit<Student, 'id' | 'email' | 'emailVerified'> & { studentId: number; note: string; status: string };
+export type TeamMember = Omit<Student, 'email' | 'emailVerified'>;
 export type Message = { id: number; author: string; body: string; nexus: boolean; createdAt: string };
 export type Milestone = { id: number; title: string; dueDate: string | null; done: boolean };
 export type Task = Milestone & { assigneeId: number | null; milestoneId: number | null; requiredSkill: string; suggestedAssigneeId: number | null };

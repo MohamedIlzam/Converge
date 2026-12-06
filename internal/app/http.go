@@ -14,9 +14,10 @@ import (
 )
 
 type Config struct {
-	Origin       string
-	SecureCookie bool
-	ProjectLimit int
+	Origin             string
+	SecureCookie       bool
+	ProjectLimit       int
+	VerificationMailer VerificationMailer
 }
 
 type server struct {
@@ -90,6 +91,8 @@ func New(db *pgxpool.Pool, config Config) http.Handler {
 		r.Post("/auth/register", handle(s.register))
 		r.Post("/auth/login", handle(s.login))
 		r.Post("/auth/logout", handle(s.logout))
+		r.Post("/auth/email/request", handle(s.requestVerification))
+		r.Post("/auth/email/verify", handle(s.verifyEmail))
 		r.Get("/me", handle(s.me))
 		r.Put("/me", handle(s.editProfile))
 		r.Route("/projects", s.projectRoutes)

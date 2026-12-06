@@ -10,3 +10,5 @@ bin/
 coverage.out
 
 apps/web/next-env.d.ts
+
+.temporal-dev.db*
