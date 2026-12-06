@@ -66,6 +66,7 @@ func (s *server) projectRoutes(r chi.Router) {
 		r.Post("/invitations", handle(s.invite))
 		r.Get("/applications", handle(s.applications))
 		r.Put("/applications/{studentID}", handle(s.reviewApplication))
+		r.Route("/workspace", s.workspaceRoutes)
 	})
 }
 
