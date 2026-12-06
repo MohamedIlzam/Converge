@@ -30,12 +30,14 @@ type chatMessage struct {
 }
 
 type task struct {
-	ID          int64   `json:"id"`
-	Title       string  `json:"title"`
-	AssigneeID  *int64  `json:"assigneeId"`
-	MilestoneID *int64  `json:"milestoneId"`
-	DueDate     *string `json:"dueDate"`
-	Done        bool    `json:"done"`
+	ID                  int64   `json:"id"`
+	Title               string  `json:"title"`
+	AssigneeID          *int64  `json:"assigneeId"`
+	MilestoneID         *int64  `json:"milestoneId"`
+	DueDate             *string `json:"dueDate"`
+	RequiredSkill       string  `json:"requiredSkill"`
+	SuggestedAssigneeID *int64  `json:"suggestedAssigneeId"`
+	Done                bool    `json:"done"`
 }
 
 type milestone struct {
@@ -57,6 +59,7 @@ func (s *server) workspaceRoutes(r chi.Router) {
 	r.Post("/messages", handle(s.postMessage))
 	r.Post("/tasks", handle(s.createTask))
 	r.Put("/tasks/{itemID}", handle(s.updateTask))
+	r.Put("/tasks/{itemID}/assignee", handle(s.assignTask))
 	r.Post("/milestones", handle(s.createMilestone))
 	r.Put("/milestones/{itemID}", handle(s.updateMilestone))
 	r.Post("/links", handle(s.addLink))
@@ -118,7 +121,19 @@ func (s *server) workspace(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	tasks, err := readList[task](ctx, s.db, "SELECT id,title,assignee_id,milestone_id,due_date::text,done FROM tasks WHERE project_id=$1 ORDER BY done,due_date,id", a.id)
+	tasks, err := readList[task](ctx, s.db, `
+		SELECT t.id,t.title,t.assignee_id,t.milestone_id,t.due_date::text,t.required_skill,suggested.id,t.done
+		FROM tasks t LEFT JOIN LATERAL (
+			SELECT u.id FROM project_members m JOIN students u ON u.id=m.student_id
+			WHERE m.project_id=t.project_id AND EXISTS (
+				SELECT 1 FROM unnest(u.skills) AS skill WHERE lower(skill)=lower(t.required_skill)
+			)
+			ORDER BY (
+				SELECT count(*) FROM tasks active WHERE active.project_id=t.project_id AND active.assignee_id=u.id AND NOT active.done
+			), u.id
+			LIMIT 1
+		) suggested ON t.assignee_id IS NULL AND NOT t.done AND t.required_skill<>''
+		WHERE t.project_id=$1 ORDER BY t.done,t.due_date,t.id`, a.id)
 	if err != nil {
 		return err
 	}
@@ -180,8 +195,12 @@ func (s *server) postMessage(w http.ResponseWriter, r *http.Request) error {
 	ctx := r.Context()
 	err = pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) error {
 		// Serialize chat writes within a room so Nexus cooldown is safe across concurrent requests.
-		if _, err := lockProject(ctx, tx, a.id); err != nil {
+		p, err := lockProject(ctx, tx, a.id)
+		if err != nil {
 			return err
+		}
+		if !p.open {
+			return failure{409, "This project has ended. Its workspace is read-only."}
 		}
 		if _, err := tx.Exec(ctx, "INSERT INTO messages (project_id,author_id,body) VALUES ($1,$2,$3)", a.id, a.member.ID, body); err != nil {
 			return err
@@ -212,9 +231,7 @@ func nexusCheckIn(ctx context.Context, tx pgx.Tx, id int64, body string) error {
 		FROM tasks WHERE project_id=$1`, id).Scan(&overdue, &unassigned, &open); err != nil {
 		return err
 	}
-	if !mentioned && overdue == 0 {
-		return nil
-	}
+
 	var coolingDown bool
 	interval := "24 hours"
 	if mentioned {
@@ -227,13 +244,34 @@ func nexusCheckIn(ctx context.Context, tx pgx.Tx, id int64, body string) error {
 	if coolingDown {
 		return nil
 	}
-	reply := fmt.Sprintf("Team check-in · %d open tasks, %d overdue, %d unassigned.", open, overdue, unassigned)
+	inactive, err := readList[roomMember](ctx, tx, `
+		SELECT u.id,u.name,u.university,u.skills FROM project_members m
+		JOIN students u ON u.id=m.student_id
+		WHERE m.project_id=$1 AND m.joined_at<now()-interval '7 days'
+		AND NOT EXISTS (SELECT 1 FROM messages recent
+			WHERE recent.project_id=m.project_id AND recent.author_id=m.student_id
+			AND recent.created_at>=now()-interval '7 days')
+		ORDER BY u.id LIMIT 5`, id)
+	if err != nil {
+		return err
+	}
+	if !mentioned && overdue == 0 && len(inactive) == 0 {
+		return nil
+	}
+	reply := fmt.Sprintf("Team check-in · Open tasks: %d · Overdue: %d · Unassigned: %d.", open, overdue, unassigned)
 	if overdue > 0 {
 		reply += " Can owners update overdue tasks or flag a blocker?"
 	} else if unassigned > 0 {
 		reply += " Pick an owner for the next unassigned task in the team board."
 	}
-	_, err := tx.Exec(ctx, "INSERT INTO messages (project_id,body) VALUES ($1,$2)", id, reply)
+	if len(inactive) > 0 {
+		names := make([]string, 0, len(inactive))
+		for _, student := range inactive {
+			names = append(names, student.Name)
+		}
+		reply += " " + strings.Join(names, ", ") + " — could you share a progress update when you can?"
+	}
+	_, err = tx.Exec(ctx, "INSERT INTO messages (project_id,body) VALUES ($1,$2)", id, reply)
 	return err
 }
 
@@ -266,8 +304,9 @@ func (s *server) createTask(w http.ResponseWriter, r *http.Request) error {
 	}
 	var input struct {
 		planningInput
-		AssigneeID  *int64 `json:"assigneeId"`
-		MilestoneID *int64 `json:"milestoneId"`
+		AssigneeID    *int64 `json:"assigneeId"`
+		MilestoneID   *int64 `json:"milestoneId"`
+		RequiredSkill string `json:"requiredSkill"`
 	}
 	if err := readJSON(w, r, &input); err != nil {
 		return err
@@ -275,12 +314,16 @@ func (s *server) createTask(w http.ResponseWriter, r *http.Request) error {
 	if err := input.validate(); err != nil {
 		return err
 	}
+	input.RequiredSkill = strings.TrimSpace(input.RequiredSkill)
+	if !validText(input.RequiredSkill, 0, 32) {
+		return failure{400, "The required skill can have at most 32 characters."}
+	}
 	var id int64
-	err = s.db.QueryRow(r.Context(), `INSERT INTO tasks (project_id,title,due_date,assignee_id,milestone_id)
-		SELECT $1,$2,nullif($3,'')::date,$4,$5
+	err = s.db.QueryRow(r.Context(), `INSERT INTO tasks (project_id,title,due_date,assignee_id,milestone_id,required_skill)
+		SELECT $1,$2,nullif($3,'')::date,$4,$5,$6
 		WHERE ($4::bigint IS NULL OR EXISTS (SELECT 1 FROM project_members WHERE project_id=$1 AND student_id=$4))
 		AND ($5::bigint IS NULL OR EXISTS (SELECT 1 FROM milestones WHERE project_id=$1 AND id=$5))
-		RETURNING id`, a.id, input.Title, input.DueDate, input.AssigneeID, input.MilestoneID).Scan(&id)
+		RETURNING id`, a.id, input.Title, input.DueDate, input.AssigneeID, input.MilestoneID, input.RequiredSkill).Scan(&id)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return failure{400, "Choose an assignee and milestone from this project."}
 	}
@@ -315,6 +358,40 @@ func (s *server) createMilestone(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	respond(w, 201, map[string]int64{"id": id})
+	return nil
+}
+
+func (s *server) assignTask(w http.ResponseWriter, r *http.Request) error {
+	a, err := s.enterRoom(r)
+	if err != nil {
+		return err
+	}
+	if !a.leader {
+		return failure{403, "Only the project lead can change the task assignee."}
+	}
+	if err := a.canWrite(); err != nil {
+		return err
+	}
+	id, err := urlID(r, "itemID")
+	if err != nil {
+		return err
+	}
+	var input struct {
+		AssigneeID *int64 `json:"assigneeId"`
+	}
+	if err := readJSON(w, r, &input); err != nil {
+		return err
+	}
+	result, err := s.db.Exec(r.Context(), `UPDATE tasks SET assignee_id=$3 WHERE project_id=$1 AND id=$2
+		AND ($3::bigint IS NULL OR EXISTS (SELECT 1 FROM project_members WHERE project_id=$1 AND student_id=$3))`,
+		a.id, id, input.AssigneeID)
+	if err != nil {
+		return err
+	}
+	if result.RowsAffected() == 0 {
+		return failure{404, "Task or project assignee not found."}
+	}
+	w.WriteHeader(204)
 	return nil
 }
 
