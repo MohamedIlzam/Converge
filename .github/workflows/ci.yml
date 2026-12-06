@@ -1,0 +1,70 @@
+name: Converge CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_DB: converge
+          POSTGRES_USER: converge
+          POSTGRES_PASSWORD: converge_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U converge -d converge"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 12
+    env:
+      DATABASE_URL: postgres://converge:converge_test@127.0.0.1:5432/converge?sslmode=disable
+      TEST_DATABASE_URL: postgres://converge:converge_test@127.0.0.1:5432/converge?sslmode=disable
+      APP_ORIGIN: http://localhost:3000
+      SECURE_COOKIES: "false"
+      NEXT_TELEMETRY_DISABLED: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: apps/web/package-lock.json
+      - name: Verify Go API
+        run: |
+          test -z "$(gofmt -l cmd internal)"
+          go vet ./...
+          go test -race -v ./...
+          go build -o bin/converge-api ./cmd/api
+      - name: Build web application
+        working-directory: apps/web
+        run: |
+          npm ci
+          npm run build
+      - name: Install Chromium
+        working-directory: apps/web
+        run: npx playwright install --with-deps chromium
+      - name: Verify student and team flows in Chromium
+        run: |
+          ./bin/converge-api > api.log 2>&1 &
+          api_pid=$!
+          npm --prefix apps/web run start -- --hostname 127.0.0.1 > web.log 2>&1 &
+          web_pid=$!
+          trap 'kill "$api_pid" "$web_pid" 2>/dev/null || true' EXIT
+          if ! curl -fsS --retry 12 --retry-delay 1 --retry-all-errors --max-time 3 http://localhost:3000/api/health; then
+            cat api.log web.log
+            exit 1
+          fi
+          npm --prefix apps/web test
