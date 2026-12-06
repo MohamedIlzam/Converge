@@ -92,6 +92,7 @@ func New(db *pgxpool.Pool, config Config) http.Handler {
 		r.Post("/auth/logout", handle(s.logout))
 		r.Get("/me", handle(s.me))
 		r.Put("/me", handle(s.editProfile))
+		r.Route("/projects", s.projectRoutes)
 	})
 	return r
 }
