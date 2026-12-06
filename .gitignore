@@ -8,3 +8,5 @@ test-results/
 *.tsbuildinfo
 bin/
 coverage.out
+
+apps/web/next-env.d.ts
